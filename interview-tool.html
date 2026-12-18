@@ -2976,30 +2976,12 @@ XPath books: //div[@class='side_categories']/ul/li/a[normalize-space()='Books']/
             rememberInterviewer(sel.value);
             saveCurrentCandidateData();
         }
-        function migrateLegacySectionNotes(data) {
-            if (!data || typeof data !== 'object') return;
-            const map = {
-                section1Notes: 'sectionWebNotes',
-                section2Notes: 'sectionMobileNotes',
-                section3Notes: 'sectionApiNotes',
-                section4Notes: 'sectionCicdNotes',
-                section5Notes: 'sectionAiNotes',
-                section6Notes: 'sectionSqlNotes',
-                section7Notes: 'sectionPerfNotes'
-            };
-            Object.entries(map).forEach(([oldKey, newKey]) => {
-                const legacy = String(data[oldKey] ?? '').trim();
-                const current = String(data[newKey] ?? '').trim();
-                if (legacy && !current) data[newKey] = data[oldKey];
-            });
-        }
         function normalizeCandidateRecord(candidate) {
             if (!candidate.data) candidate.data = {};
             if (!candidate.customQuestions) candidate.customQuestions = {};
             if (!candidate.questionEdits) candidate.questionEdits = {};
             if (!candidate.exercises) candidate.exercises = {};
             if (!candidate.legacyPrompts) candidate.legacyPrompts = {};
-            migrateLegacySectionNotes(candidate.data);
             migrateQuestionIdAliases(candidate);
             Object.values(candidate.customQuestions).forEach((q) => {
                 if (q?.sectionId && LEGACY_SECTION_ID_MAP[q.sectionId]) q.sectionId = LEGACY_SECTION_ID_MAP[q.sectionId];
@@ -3263,22 +3245,15 @@ ORDER BY account_id;`;
             const d = candidate.data || {};
             return d[questionAskedExcludeKey(questionId)] === true;
         }
-        function isQuestionIncludedInEvidence(candidate, questionId, answerKey, askedKey) {
+        function isQuestionIncludedInEvidence(candidate, questionId, answerKey) {
             if (!candidate || !answerKey) return false;
-            const d = candidate.data || {};
-            const trimmed = trimQuestionAnswer(d[answerKey]);
-            if (!questionId) {
-                if (askedKey) {
-                    const legacyQid = questionIdFromAskedKey(askedKey);
-                    if (legacyQid && isQuestionExplicitlyExcluded(candidate, legacyQid)) return false;
-                    if (d[askedKey] === true) return true;
-                }
-                return !!trimmed;
-            }
-            if (isQuestionExplicitlyExcluded(candidate, questionId)) return false;
-            if (askedKey && d[askedKey] === true) return true;
-            if (trimmed) return true;
-            return false;
+            if (questionId && isQuestionExplicitlyExcluded(candidate, questionId)) return false;
+            return !!trimQuestionAnswer((candidate.data || {})[answerKey]);
+        }
+        function isCustomQuestionVisibleInInterview(candidate, questionId) {
+            const q = candidate?.customQuestions?.[questionId];
+            if (!q?.sectionId) return false;
+            return AXOS_INTERVIEW_SECTIONS.some((s) => s.navId === q.sectionId);
         }
         function computeQuestionCheckboxChecked(candidate, questionId, answerKey) {
             if (isQuestionExplicitlyExcluded(candidate, questionId)) return false;
@@ -4619,9 +4594,7 @@ ORDER BY account_id;`;
 
         function questionEvidencePreviewStatus(item) {
             if (isQuestionEvidenceSectionNote(item)) return 'Section notes included';
-            if (item?.legacy) return 'Legacy · included';
-            if (String(item?.answer || '').trim() === 'unknown') return 'Asked · no answer captured';
-            if (String(item?.answer || '').trim()) return 'Asked · answer recorded';
+            if (String(item?.answer || '').trim()) return 'Answer recorded';
             return 'Included';
         }
 
@@ -4744,6 +4717,11 @@ ORDER BY account_id;`;
                 const markup = buildEvaluationIncludedPreviewMarkup(questions, exercises);
                 countsEl.textContent = markup.countsText;
                 bodyEl.innerHTML = markup.bodyHtml;
+                const promptOut = document.getElementById('promptOutput');
+                if (promptOut?.classList.contains('visible')) {
+                    const promptEl = document.getElementById('promptText');
+                    if (promptEl) promptEl.textContent = buildAIPromptText(candidate);
+                }
             } finally {
                 evaluationPreviewRefreshing = false;
             }
@@ -5784,6 +5762,10 @@ ${rules}`;
             buildCandidateDataSnapshot,
             getExerciseEvidence,
             getQuestionEvidence,
+            isQuestionIncludedInEvidence,
+            isCustomQuestionVisibleInInterview,
+            trimQuestionAnswer,
+            exerciseAttemptIsRecorded,
             parseEvaluationPlainText,
             buildEvaluationTextFromAI,
             normalizeEvaluationOutput,
@@ -5987,7 +5969,7 @@ ${rules}`;
                 return p;
             };
 
-            const pushEvidence = ({ section, prompt, answerKey, askedKey, questionId = null, legacy = false, isNote = false }) => {
+            const pushEvidence = ({ section, prompt, answerKey, questionId = null, isNote = false, custom = false }) => {
                 if (seenAnswerKeys.has(answerKey)) return;
                 const trimmed = trimQuestionAnswer(d[answerKey]);
                 if (isNote) {
@@ -5996,28 +5978,14 @@ ${rules}`;
                     out.push({ section, prompt, answer: trimmed, asked: true, isNote: true });
                     return;
                 }
-                const qid = questionId || questionIdFromAskedKey(askedKey);
-                if (!isQuestionIncludedInEvidence(candidate, qid, answerKey, askedKey)) return;
+                if (!isQuestionIncludedInEvidence(candidate, questionId, answerKey)) return;
                 seenAnswerKeys.add(answerKey);
-                const askedFlag = !!(askedKey && d[askedKey] === true) || !!trimmed;
-                if (askedFlag && !trimmed) {
-                    out.push({
-                        section,
-                        prompt: formatPrompt(prompt, questionId, legacy),
-                        answer: 'unknown',
-                        asked: true,
-                        legacy,
-                        custom: !!section.includes('(custom)')
-                    });
-                    return;
-                }
                 out.push({
                     section,
-                    prompt: formatPrompt(prompt, questionId, legacy),
+                    prompt: formatPrompt(prompt, questionId, false),
                     answer: trimmed,
                     asked: true,
-                    legacy,
-                    custom: !!section.includes('(custom)')
+                    custom: custom || section.includes('(custom)')
                 });
             };
 
@@ -6029,21 +5997,19 @@ ${rules}`;
                         section: sectionTitle,
                         prompt,
                         answerKey: q.answerKey,
-                        askedKey: `${q.id}_asked`,
                         questionId: q.id
                     });
                 });
             });
 
             Object.entries(candidate.customQuestions || {}).forEach(([id, q]) => {
-                if (!q?.answerName) return;
+                if (!q?.answerName || !isCustomQuestionVisibleInInterview(candidate, id)) return;
                 const secDef = AXOS_INTERVIEW_SECTIONS.find((s) => s.navId === q.sectionId);
                 const section = secDef ? secDef.title.replace(/^Section \d+:\s*/, '') : (q.sectionId || 'Custom');
                 pushEvidence({
                     section: `${section} (custom)`,
                     prompt: q.text || '',
                     answerKey: q.answerName,
-                    askedKey: `${id}_asked`,
                     questionId: id,
                     custom: true
                 });
@@ -6054,18 +6020,7 @@ ${rules}`;
                     section: `${section} notes`,
                     prompt: `[${section} interviewer notes]`,
                     answerKey: key,
-                    askedKey: null,
                     isNote: true
-                });
-            });
-
-            LEGACY_QUESTION_EVIDENCE.forEach((leg) => {
-                pushEvidence({
-                    section: leg.section,
-                    prompt: leg.prompt,
-                    answerKey: leg.answerKey,
-                    askedKey: leg.askedKey,
-                    legacy: true
                 });
             });
 
